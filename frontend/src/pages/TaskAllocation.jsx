@@ -32,7 +32,13 @@ export default function TaskAllocation() {
   const isEmployee = !isAdmin && !isManager; 
 
   const canViewTasks = hasPermission(user, 'VIEW_TASKS');
-  const canManage = hasPermission(user, 'MANAGE_TASKS');
+  const isSupervisingPartnerOrJobManager = tasks.some(
+    (t) =>
+      Number(t.job?.partner_id) === Number(user?.emp_id) ||
+      Number(t.job?.manager_id) === Number(user?.emp_id) ||
+      Number(t.job?.loe?.partner_id) === Number(user?.emp_id)
+  );
+  const canManage = hasPermission(user, 'MANAGE_TASKS') || isSupervisingPartnerOrJobManager;
 
   // Navigation View & Tab Modes (Employees default to tracker list)
   const [activeView, setActiveView] = useState(isEmployee ? 'tracker' : 'allocation'); // 'allocation' | 'tracker'
@@ -128,7 +134,7 @@ export default function TaskAllocation() {
       if (isAdmin) {
         url = `${API_BASE}/api/tasks?role=ADMIN`;
       } else if (isManager) {
-        url = `${API_BASE}/api/tasks?department_id=${userDeptId}&role=MANAGER`;
+        url = `${API_BASE}/api/tasks?department_id=${userDeptId}&emp_id=${user?.emp_id}&role=MANAGER`;
       }
 
       const response = await fetch(url, { headers: { 'Authorization': `Bearer ${token}` } });

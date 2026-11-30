@@ -54,6 +54,43 @@ function generateLoeCode(deptName, serviceName, dateOrYear, number = 1) {
   return `LOE - ${deptCode}/${srvCode}/${yr}/${numCode}`;
 }
 
+/**
+ * Generates custom Job ID: JOB/[COMPANY]/[YY]/[NUMBER] in FULL CAPS (e.g. JOB/PMTI/26/001)
+ */
+function generateJobCode(companyName, dateOrYear, number = 1) {
+  let comp = (companyName || 'CMP')
+    .replace(/\b(pvt|ltd|limited|private|llc|inc|corp|co|company|plc)\b/gi, '')
+    .trim();
+
+  const compWords = comp.split(/\s+/).filter(Boolean);
+  let compCode = compWords.length >= 2
+    ? compWords.map(w => w[0]).join('')
+    : (compWords[0] || 'CMP').slice(0, 3);
+  compCode = compCode.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'CMP';
+
+  let yr = String(new Date().getFullYear()).slice(-2);
+  if (dateOrYear) {
+    const d = new Date(dateOrYear);
+    if (!isNaN(d.getTime())) {
+      yr = String(d.getFullYear()).slice(-2);
+    }
+  }
+
+  const numCode = String(number || 1).padStart(3, '0');
+  return `JOB/${compCode}/${yr}/${numCode}`.toUpperCase();
+}
+
+/**
+ * Computes job invoicing status based on LOE agreed value vs total invoiced amount.
+ */
+function computeJobInvoicingStatus(loeItems = [], invoices = []) {
+  const agreedTotal = (loeItems || []).reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const invoicedTotal = (invoices || []).reduce((sum, inv) => sum + Number(inv.total_amount || 0), 0);
+  if (invoicedTotal <= 0) return 'Not Invoiced';
+  if (agreedTotal > 0 && invoicedTotal + 0.01 < agreedTotal) return 'Partially Invoiced';
+  return 'Invoiced';
+}
+
 // Helper to extract fields directly from an LOE database record
 function enrichLoeWithCode(loe) {
   if (!loe) return loe;
@@ -61,15 +98,31 @@ function enrichLoeWithCode(loe) {
   const deptName = firstItem?.service?.department?.name || 'GEN';
   const serviceName = firstItem?.service?.name || 'SRV';
   const year = loe.start_date || new Date();
-  
-  return {
+
+  const enriched = {
     ...loe,
     loe_code: generateLoeCode(deptName, serviceName, year, loe.loe_id)
   };
+
+  if (enriched.job && !enriched.job.job_code) {
+    enriched.job = {
+      ...enriched.job,
+      job_code: generateJobCode(loe.company?.name, year, enriched.job.job_id)
+    };
+  } else if (enriched.job && enriched.job.job_code) {
+    enriched.job = {
+      ...enriched.job,
+      job_code: String(enriched.job.job_code).toUpperCase()
+    };
+  }
+
+  return enriched;
 }
 
 module.exports = { 
   generateTaskCode, 
+  generateJobCode,
   generateLoeCode,
+  computeJobInvoicingStatus,
   enrichLoeWithCode 
 };

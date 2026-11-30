@@ -53,6 +53,15 @@ const createCrudRouter = (controller) => {
     router.post('/:id/send-to-client', controller.sendToClient);
     router.post('/:id/dispatch', controller.sendToClient);
   }
+  if (typeof controller.markSentToClient === 'function') {
+    router.put('/:id/mark-sent', controller.markSentToClient);
+    router.post('/:id/mark-sent', controller.markSentToClient);
+  }
+
+  // Job Invoicing Status & Reason endpoint
+  if (typeof controller.updateInvoicingStatus === 'function') {
+    router.put('/:id/invoicing-status', controller.updateInvoicingStatus);
+  }
 
   // Client Acceptance & Approval endpoints
   if (typeof controller.clientAcceptance === 'function') {

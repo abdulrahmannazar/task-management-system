@@ -28,6 +28,9 @@ export default function InvoiceManager() {
   const [successMsg, setSuccessMsg] = useState('');
   const [remindingId, setRemindingId] = useState(null);
   const [downloadingId, setDownloadingId] = useState(null);
+  const [markingSentId, setMarkingSentId] = useState(null);
+  const [jobInvoicingModal, setJobInvoicingModal] = useState(null); // { job_id, job_code, company_name, invoicing_status, not_invoiced_reason }
+  const [savingJobInvoicing, setSavingJobInvoicing] = useState(false);
 
   // View Controls
   const [activeMainTab, setActiveMainTab] = useState('invoices'); // 'invoices' | 'reports'
@@ -172,6 +175,83 @@ export default function InvoiceManager() {
       setError(err.message);
     } finally {
       setRemindingId(null);
+    }
+  };
+
+  const handleMarkSentToClient = async (inv, e) => {
+    if (e) e.stopPropagation();
+    try {
+      setMarkingSentId(inv.invoice_id);
+      setError('');
+      const response = await fetch(`${API_BASE}/api/invoices/${inv.invoice_id}/mark-sent`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ is_sent_to_client: true })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Failed to mark invoice as sent');
+
+      setInvoices((prev) =>
+        prev.map((item) =>
+          item.invoice_id === inv.invoice_id
+            ? (data.invoice || { ...item, is_sent_to_client: true, sent_at: data.sent_at || new Date().toISOString() })
+            : item
+        )
+      );
+      showSuccessBanner(data.message || `INV-${String(inv.invoice_id).padStart(5, '0')} marked as Sent to Client.`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setMarkingSentId(null);
+    }
+  };
+
+  const openJobInvoicingModal = (inv, e) => {
+    if (e) e.stopPropagation();
+    const job = inv.job;
+    if (!job?.job_id) return;
+    setJobInvoicingModal({
+      job_id: job.job_id,
+      job_code: job.job_code || `JOB-#${job.job_id}`,
+      company_name: job.loe?.company?.name || 'Client',
+      invoicing_status: job.invoicing_status || 'Invoiced',
+      not_invoiced_reason: job.not_invoiced_reason || ''
+    });
+  };
+
+  const handleSaveJobInvoicingStatus = async (e) => {
+    e.preventDefault();
+    if (!jobInvoicingModal) return;
+    if (jobInvoicingModal.invoicing_status === 'Not Invoiced' && !String(jobInvoicingModal.not_invoiced_reason || '').trim()) {
+      setError('Please provide an explanation when marking a job as Not Invoiced.');
+      return;
+    }
+    try {
+      setSavingJobInvoicing(true);
+      setError('');
+      const response = await fetch(`${API_BASE}/api/jobs/${jobInvoicingModal.job_id}/invoicing-status`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          invoicing_status: jobInvoicingModal.invoicing_status,
+          not_invoiced_reason: jobInvoicingModal.not_invoiced_reason
+        })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Failed to update invoicing status');
+      setJobInvoicingModal(null);
+      showSuccessBanner(data.message || 'Job invoicing status updated.');
+      await fetchInvoices();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSavingJobInvoicing(false);
     }
   };
 
@@ -1288,8 +1368,9 @@ export default function InvoiceManager() {
                           <th style={{ ...styles.th, textAlign: 'right', minWidth: '100px' }}>Paid Amount</th>
                           <th style={{ ...styles.th, textAlign: 'right', minWidth: '110px' }}>Balance Due</th>
                           <th style={{ ...styles.th, minWidth: '100px', whiteSpace: 'nowrap' }}>Due Date</th>
-                          <th style={{ ...styles.th, textAlign: 'center', whiteSpace: 'nowrap', minWidth: '105px' }}>Status</th>
-                          <th style={{ ...styles.th, textAlign: 'center', minWidth: '140px' }}>Actions</th>
+                          <th style={{ ...styles.th, textAlign: 'center', whiteSpace: 'nowrap', minWidth: '130px' }}>Invoicing &amp; Dispatch</th>
+                          <th style={{ ...styles.th, textAlign: 'center', whiteSpace: 'nowrap', minWidth: '105px' }}>Payment Status</th>
+                          <th style={{ ...styles.th, textAlign: 'center', minWidth: '185px' }}>Actions</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1367,20 +1448,78 @@ export default function InvoiceManager() {
                                 {inv.due_date ? new Date(inv.due_date).toLocaleDateString() : 'N/A'}
                               </td>
 
-                              {/* Clean, well-spaced Status Badge (No awkward vertical line breaks) */}
+                              {/* Granular Invoicing & Client Dispatch States */}
+                              <td style={{ ...styles.td, textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
+                                {(() => {
+                                  const jobInvStatus = inv.job?.invoicing_status || 'Invoiced';
+                                  const isSent = Boolean(inv.is_sent_to_client);
+                                  const invBg = jobInvStatus === 'Invoiced' ? '#ecfdf5' : jobInvStatus === 'Partially Invoiced' ? '#fffbeb' : '#fff1f2';
+                                  const invColor = jobInvStatus === 'Invoiced' ? '#059669' : jobInvStatus === 'Partially Invoiced' ? '#d97706' : '#e11d48';
+                                  const invBorder = jobInvStatus === 'Invoiced' ? '#a7f3d0' : jobInvStatus === 'Partially Invoiced' ? '#fde68a' : '#fecdd3';
+                                  return (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'center' }}>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => canManage && openJobInvoicingModal(inv, e)}
+                                        title={inv.job?.not_invoiced_reason ? `Reason: ${inv.job.not_invoiced_reason}` : 'Click to update Job Invoicing Status / Reason'}
+                                        style={{
+                                          ...styles.badge,
+                                          background: invBg,
+                                          color: invColor,
+                                          border: `1px solid ${invBorder}`,
+                                          fontSize: '10.5px',
+                                          padding: '2px 8px',
+                                          cursor: canManage ? 'pointer' : 'default'
+                                        }}
+                                      >
+                                        {jobInvStatus}
+                                      </button>
+                                      {jobInvStatus === 'Not Invoiced' && inv.job?.not_invoiced_reason && (
+                                        <span style={{ fontSize: '10px', color: '#9f1239', maxWidth: '140px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={inv.job.not_invoiced_reason}>
+                                          {inv.job.not_invoiced_reason}
+                                        </span>
+                                      )}
+                                      <span
+                                        style={{
+                                          ...styles.badge,
+                                          background: isSent ? '#f0f9ff' : '#f8fafc',
+                                          color: isSent ? '#0369a1' : '#64748b',
+                                          border: `1px solid ${isSent ? '#bae6fd' : '#cbd5e1'}`,
+                                          fontSize: '10px',
+                                          padding: '2px 7px'
+                                        }}
+                                        title={inv.sent_at ? `Sent at ${new Date(inv.sent_at).toLocaleString()}` : 'Approved internally — not yet dispatched to client'}
+                                      >
+                                        {isSent ? '✓ Sent to Client' : 'Internal · Not Sent'}
+                                      </span>
+                                    </div>
+                                  );
+                                })()}
+                              </td>
+
+                              {/* Clean, well-spaced Payment Status Badge (with Overdue detection) */}
                               <td style={{ ...styles.td, textAlign: 'center', whiteSpace: 'nowrap' }}>
-                                <span style={{
-                                  ...styles.badge,
-                                  ...getStatusBadgeStyle(inv.status),
-                                  minWidth: '85px',
-                                  padding: '5px 12px'
-                                }}>
-                                  {inv.status}
-                                </span>
+                                {(() => {
+                                  const isOverdueInv = inv.status !== 'Paid' && inv.due_date && new Date(inv.due_date) < new Date();
+                                  const label = isOverdueInv ? 'Overdue' : inv.status;
+                                  const badgeColors = isOverdueInv
+                                    ? { background: '#fef2f2', color: '#b91c1c', border: '1px solid #fca5a5' }
+                                    : getStatusBadgeStyle(inv.status);
+                                  return (
+                                    <span style={{
+                                      ...styles.badge,
+                                      ...badgeColors,
+                                      minWidth: '85px',
+                                      padding: '5px 12px'
+                                    }}>
+                                      {label}
+                                    </span>
+                                  );
+                                })()}
                               </td>
 
                               <td style={{ ...styles.td, textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
-                                <div style={{ display: 'flex', gap: '6px', justifyContent: 'center' }}>
+                                <div style={{ display: 'flex', gap: '5px', justifyContent: 'center', flexWrap: 'wrap' }}>
                                   <button
                                     type="button"
                                     onClick={() => setViewingInvoice(inv)}
@@ -1389,6 +1528,23 @@ export default function InvoiceManager() {
                                   >
                                     View
                                   </button>
+
+                                  {canManage && !inv.is_sent_to_client && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => handleMarkSentToClient(inv, e)}
+                                      disabled={markingSentId === inv.invoice_id}
+                                      style={{
+                                        ...styles.tblViewBtn,
+                                        background: '#0f172a',
+                                        color: '#ffffff',
+                                        borderColor: '#0f172a'
+                                      }}
+                                      title="Mark Invoice as Sent to Client"
+                                    >
+                                      {markingSentId === inv.invoice_id ? '...' : 'Mark Sent'}
+                                    </button>
+                                  )}
 
                                   {canManage && inv.status !== 'Paid' && (
                                     <button
@@ -1923,6 +2079,70 @@ export default function InvoiceManager() {
                 )}
               </div>
             )}
+          </div>
+        )}
+
+        {/* ============================================================
+            MODAL 0: JOB INVOICING STATUS & NOT-INVOICED REASON
+           ============================================================ */}
+        {jobInvoicingModal && (
+          <div style={styles.modalOverlay} onClick={() => setJobInvoicingModal(null)}>
+            <div style={styles.modalBox} onClick={(e) => e.stopPropagation()}>
+              <div style={styles.modalHeader}>
+                <h3 style={{ margin: 0, fontSize: '17px', color: '#0f172a' }}>
+                  Update Invoicing Status — {jobInvoicingModal.job_code}
+                </h3>
+                <button type="button" onClick={() => setJobInvoicingModal(null)} style={styles.closeModalBtn}>✕</button>
+              </div>
+              <form onSubmit={handleSaveJobInvoicingStatus} style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <div style={{ background: '#f8fafc', padding: '10px 12px', borderRadius: '6px', border: '1px solid #e2e8f0', fontSize: '13px', color: '#334155' }}>
+                  <strong>Client:</strong> {jobInvoicingModal.company_name}
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12.5px', fontWeight: '600', color: '#334155', marginBottom: '6px' }}>
+                    Invoicing Status *
+                  </label>
+                  <select
+                    value={jobInvoicingModal.invoicing_status}
+                    onChange={(e) => setJobInvoicingModal((prev) => ({ ...prev, invoicing_status: e.target.value }))}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '13.5px' }}
+                  >
+                    <option value="Invoiced">Invoiced</option>
+                    <option value="Partially Invoiced">Partially Invoiced</option>
+                    <option value="Not Invoiced">Not Invoiced</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12.5px', fontWeight: '600', color: '#334155', marginBottom: '6px' }}>
+                    Reason / Notes {jobInvoicingModal.invoicing_status === 'Not Invoiced' ? '(Required *)' : '(Optional)'}
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={jobInvoicingModal.not_invoiced_reason}
+                    onChange={(e) => setJobInvoicingModal((prev) => ({ ...prev, not_invoiced_reason: e.target.value }))}
+                    placeholder={jobInvoicingModal.invoicing_status === 'Not Invoiced' ? 'Explain why this engagement has not been invoiced yet...' : 'Optional invoicing note...'}
+                    required={jobInvoicingModal.invoicing_status === 'Not Invoiced'}
+                    style={{ width: '100%', padding: '9px 12px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '13.5px', boxSizing: 'border-box', fontFamily: 'inherit' }}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '6px' }}>
+                  <button
+                    type="button"
+                    onClick={() => setJobInvoicingModal(null)}
+                    style={{ padding: '8px 14px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#ffffff', color: '#475569', fontWeight: '600', cursor: 'pointer' }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingJobInvoicing}
+                    style={{ padding: '8px 16px', borderRadius: '6px', border: 'none', background: '#0284c7', color: '#ffffff', fontWeight: '600', cursor: 'pointer' }}
+                  >
+                    {savingJobInvoicing ? 'Saving...' : 'Save Status'}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
         )}
 

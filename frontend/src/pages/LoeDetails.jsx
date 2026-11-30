@@ -628,6 +628,26 @@ export default function LoeDetails() {
                       <span style={styles.detailLabel}>Created By</span>
                       <span style={styles.detailValue}>{loe.creator?.name || `Employee #${loe.created_by}`}</span>
                     </div>
+                    <div style={styles.detailRow}>
+                      <span style={styles.detailLabel}>Supervising Partner</span>
+                      <span style={{ ...styles.detailValue, color: '#0f172a', fontWeight: '600' }}>
+                        {loe.partner?.name || loe.job?.partner?.name || 'Not Assigned'}
+                      </span>
+                    </div>
+                    {loe.job?.manager?.name && (
+                      <div style={styles.detailRow}>
+                        <span style={styles.detailLabel}>Assigned Manager</span>
+                        <span style={styles.detailValue}>{loe.job.manager.name}</span>
+                      </div>
+                    )}
+                    {loe.job?.job_code && (
+                      <div style={styles.detailRow}>
+                        <span style={styles.detailLabel}>Job Code</span>
+                        <span style={{ ...styles.detailValue, fontFamily: 'monospace', fontWeight: '700', color: '#0369a1' }}>
+                          {String(loe.job.job_code).toUpperCase()}
+                        </span>
+                      </div>
+                    )}
                     {loe.approver?.name && (
                       <div style={styles.detailRow}>
                         <span style={styles.detailLabel}>Approved By</span>

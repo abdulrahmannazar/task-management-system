@@ -20,8 +20,8 @@ const {
   attachSignaturesToLoes,
   deleteLoeSignature
 } = require('../services/loeSignatureService');
-const { generateTaskCode, enrichLoeWithCode } = require('../utils/taskCodeHelper');
-const { sendLoeCreatedEmail, sendInvoiceCreatedEmail, sendLoeRejectedEmail, sendLoeDispatchToClientEmail } = require('../services/emailService');
+const { generateTaskCode, generateJobCode, computeJobInvoicingStatus, enrichLoeWithCode } = require('../utils/taskCodeHelper');
+const { sendLoeCreatedEmail, sendLoeRejectedEmail, sendLoeDispatchToClientEmail } = require('../services/emailService');
 
 
 async function notifyManagersOfLoeRejection(loe, reason, reviewerId) {
@@ -88,30 +88,89 @@ async function getManagersAndAdmins() {
   });
 }
 
-async function processApprovedLoe(loeId, managerEmpId) {
+const LOE_STANDARD_INCLUDE = {
+  company: true,
+  creator: { select: { emp_id: true, name: true, email: true, role: true } },
+  approver: { select: { emp_id: true, name: true, email: true, role: true } },
+  partner: { select: { emp_id: true, name: true, email: true, role: true } },
+  loe_items: { include: { service: { include: { department: true } } } },
+  job: {
+    include: {
+      manager: { select: { emp_id: true, name: true, email: true, role: true } },
+      partner: { select: { emp_id: true, name: true, email: true, role: true } },
+      invoices: {
+        include: { payments: true },
+        orderBy: { invoice_id: 'desc' }
+      },
+      tasks: {
+        select: {
+          task_id: true,
+          task_code: true,
+          status: true,
+          is_recurring: true,
+          recurrence_interval: true,
+          assignees: { select: { emp_id: true, name: true } }
+        }
+      }
+    }
+  }
+};
+
+async function processApprovedLoe(loeId, managerEmpId, partnerEmpId) {
   const loe = await prisma.loe.findUnique({
     where: { loe_id: loeId },
     include: { 
       company: true,
       creator: true,
+      partner: true,
       loe_items: { include: { service: { include: { department: true } } } } 
     }
   });
   if (!loe) return;
 
   const currency = loe.currency || 'LKR';
+  const resolvedPartnerId = partnerEmpId
+    ? parseInt(partnerEmpId)
+    : (loe.partner_id || null);
 
   let job = await prisma.job.findUnique({ where: { loe_id: loeId } });
+  let isNewJob = false;
 
   if (!job) {
+    isNewJob = true;
     job = await prisma.job.create({
       data: {
         loe_id: loeId,
         manager_id: managerEmpId ? parseInt(managerEmpId) : loe.created_by,
-        status: 'In-Progress'
+        partner_id: resolvedPartnerId,
+        status: 'In-Progress',
+        invoicing_status: 'Not Invoiced'
       }
     });
+    const computedJobCode = generateJobCode(loe.company?.name, loe.start_date, job.job_id);
+    job = await prisma.job.update({
+      where: { job_id: job.job_id },
+      data: { job_code: computedJobCode }
+    });
+  } else {
+    const jobUpdates = {};
+    if (!job.job_code) {
+      jobUpdates.job_code = generateJobCode(loe.company?.name, loe.start_date, job.job_id);
+    }
+    if (resolvedPartnerId && !job.partner_id) {
+      jobUpdates.partner_id = resolvedPartnerId;
+    }
+    if (Object.keys(jobUpdates).length > 0) {
+      job = await prisma.job.update({
+        where: { job_id: job.job_id },
+        data: jobUpdates
+      });
+    }
   }
+
+  const recurringFrequencies = ['Monthly', 'Quarterly', 'Annually'];
+  const isRecurring = recurringFrequencies.includes(loe.billing_frequency);
+  const recurrenceInterval = isRecurring ? loe.billing_frequency : null;
 
   for (let i = 0; i < loe.loe_items.length; i++) {
     const item = loe.loe_items[i];
@@ -124,7 +183,7 @@ async function processApprovedLoe(loeId, managerEmpId) {
         loe.company?.name,
         item.custom_scope || item.service?.name,
         i + 1
-      );
+      ).toUpperCase();
 
       await prisma.task.create({
         data: {
@@ -134,7 +193,9 @@ async function processApprovedLoe(loeId, managerEmpId) {
           scope: item.custom_scope,
           status: 'Pending',
           deadline: null,
-          service_deadline: null
+          service_deadline: null,
+          is_recurring: isRecurring,
+          recurrence_interval: recurrenceInterval
         }
       });
     }
@@ -147,6 +208,23 @@ async function processApprovedLoe(loeId, managerEmpId) {
     orderBy: { issued_date: 'desc' }
   });
 
+  const leaders = await getManagersAndAdmins();
+  const recipientIds = new Set(leaders.map(l => l.emp_id));
+  if (job.manager_id) recipientIds.add(job.manager_id);
+  if (job.partner_id) recipientIds.add(job.partner_id);
+
+  if (isNewJob) {
+    for (const empId of recipientIds) {
+      await prisma.notification.create({
+        data: {
+          emp_id: empId,
+          title: 'New Job Awaiting Task Allocation',
+          message: `Job ${job.job_code} for ${loe.company.name} is now active with ${loe.loe_items.length} task(s) awaiting team allocation.`
+        }
+      });
+    }
+  }
+
   if (!existingInvoice) {
     const issuedDate = new Date();
     const dueDate = new Date();
@@ -158,26 +236,19 @@ async function processApprovedLoe(loeId, managerEmpId) {
         total_amount: totalAmount,
         status: 'Not Paid',
         issued_date: issuedDate,
-        due_date: dueDate
+        due_date: dueDate,
+        is_sent_to_client: false,
+        sent_at: null
       }
     });
 
-    const leaders = await getManagersAndAdmins();
-    for (const leader of leaders) {
-      sendInvoiceCreatedEmail(
-        leader.email,
-        leader.name,
-        loe.company.name,
-        newInvoice.invoice_id,
-        totalAmount,
-        dueDate,
-        currency
-      );
+    // Dashboard-first in-app alert (no repetitive email inbox flooding)
+    for (const empId of recipientIds) {
       await prisma.notification.create({
         data: {
-          emp_id: leader.emp_id,
-          title: 'Invoice Generated',
-          message: `INV-${String(newInvoice.invoice_id).padStart(5, '0')} for ${loe.company.name} (${currency} ${Number(totalAmount).toFixed(2)}) has been generated.`
+          emp_id: empId,
+          title: 'Invoice Created - Pending Dispatch',
+          message: `INV-${String(newInvoice.invoice_id).padStart(5, '0')} for ${loe.company.name} (${currency} ${Number(totalAmount).toFixed(2)}) has been generated internally and awaits dispatch to the client.`
         }
       });
     }
@@ -187,6 +258,13 @@ async function processApprovedLoe(loeId, managerEmpId) {
       data: { total_amount: totalAmount }
     });
   }
+
+  const allJobInvoices = await prisma.invoice.findMany({ where: { job_id: job.job_id } });
+  const invStatus = computeJobInvoicingStatus(loe.loe_items, allJobInvoices);
+  await prisma.job.update({
+    where: { job_id: job.job_id },
+    data: { invoicing_status: invStatus }
+  });
 }
 
 // GET /api/loes
@@ -201,12 +279,7 @@ exports.getAll = asyncHandler(async (req, res) => {
   }
 
   const query = {
-    include: { 
-      company: true,
-      creator: { select: { emp_id: true, name: true, email: true } },
-      approver: { select: { emp_id: true, name: true, email: true } },
-      loe_items: { include: { service: { include: { department: true } } } } 
-    },
+    include: LOE_STANDARD_INCLUDE,
     orderBy: { loe_id: 'desc' }
   };
 
@@ -217,6 +290,9 @@ exports.getAll = asyncHandler(async (req, res) => {
     }
     if (!isNaN(empId)) {
       orConditions.push({ created_by: empId });
+      orConditions.push({ partner_id: empId });
+      orConditions.push({ job: { manager_id: empId } });
+      orConditions.push({ job: { partner_id: empId } });
     }
     if (orConditions.length > 0) {
       query.where = { OR: orConditions };
@@ -246,12 +322,7 @@ exports.getById = asyncHandler(async (req, res) => {
 
   const loe = await prisma.loe.findUnique({
     where: { loe_id: loeId },
-    include: { 
-      company: true,
-      creator: { select: { emp_id: true, name: true, email: true } },
-      approver: { select: { emp_id: true, name: true, email: true } },
-      loe_items: { include: { service: { include: { department: true } } } } 
-    }
+    include: LOE_STANDARD_INCLUDE
   });
   
   if (!loe) return res.status(404).json({ error: 'LOE not found' });
@@ -309,7 +380,7 @@ async function resolveLoeItems(loeItems, defaultBillingType = 'One-Time') {
 // POST /api/loes
 exports.create = asyncHandler(async (req, res) => {
   clearLoeCache();
-  const { company_id, created_by, type, billing_frequency, currency, start_date, end_date, loe_items, signature_image, signature_name } = req.body;
+  const { company_id, created_by, partner_id, type, billing_frequency, currency, start_date, end_date, loe_items, signature_image, signature_name } = req.body;
   const resolvedItems = await resolveLoeItems(loe_items, billing_frequency || type);
   const totalAmount = resolvedItems.reduce((sum, item) => sum + Number(item.amount || 0), 0);
   const selectedCurrency = currency || 'LKR';
@@ -318,6 +389,7 @@ exports.create = asyncHandler(async (req, res) => {
     data: {
       company_id: parseInt(company_id),
       created_by: parseInt(created_by),
+      partner_id: partner_id ? parseInt(partner_id) : null,
       status: 'Approval Pending',
       type: type || 'Adhoc',
       billing_frequency: billing_frequency || 'One-Time',
@@ -334,10 +406,7 @@ exports.create = asyncHandler(async (req, res) => {
         }))
       }
     },
-    include: { 
-      company: true, 
-      loe_items: { include: { service: { include: { department: true } } } } 
-    }
+    include: LOE_STANDARD_INCLUDE
   });
 
   if (signature_image) {
@@ -364,12 +433,13 @@ exports.create = asyncHandler(async (req, res) => {
 // PUT /api/loes/:id
 exports.update = asyncHandler(async (req, res) => {
   clearLoeCache();
-  const { company_id, type, billing_frequency, currency, start_date, end_date, loe_items, signature_image, signature_name } = req.body;
+  const { company_id, partner_id, manager_id, type, billing_frequency, currency, start_date, end_date, loe_items, signature_image, signature_name } = req.body;
   const loeId = parseInt(req.params.id);
   if (isNaN(loeId)) return res.status(400).json({ error: 'Invalid LOE ID format' });
 
   const data = {};
   if (company_id) data.company_id = parseInt(company_id);
+  if (partner_id !== undefined) data.partner_id = partner_id ? parseInt(partner_id) : null;
   if (type) data.type = type;
   if (billing_frequency) data.billing_frequency = billing_frequency;
   if (currency) data.currency = currency;
@@ -396,20 +466,31 @@ exports.update = asyncHandler(async (req, res) => {
     data.loe_items = { deleteMany: {}, create: itemsToCreate };
   }
 
-  const updatedLoe = await prisma.loe.update({
+  let updatedLoe = await prisma.loe.update({
     where: { loe_id: loeId },
     data,
-    include: { 
-      company: true, 
-      loe_items: { include: { service: { include: { department: true } } } } 
-    }
+    include: LOE_STANDARD_INCLUDE
   });
 
   if (signature_image !== undefined) {
     await saveLoeSignature(loeId, signature_image, signature_name);
   }
 
-  if (allApproved) await processApprovedLoe(loeId, updatedLoe.approved_by);
+  // Sync partner_id / manager_id to existing Job if present
+  if (updatedLoe.job && (partner_id !== undefined || manager_id !== undefined)) {
+    const jobSync = {};
+    if (partner_id !== undefined) jobSync.partner_id = partner_id ? parseInt(partner_id) : null;
+    if (manager_id) jobSync.manager_id = parseInt(manager_id);
+    if (Object.keys(jobSync).length > 0) {
+      await prisma.job.update({
+        where: { job_id: updatedLoe.job.job_id },
+        data: jobSync
+      });
+    }
+  }
+
+  if (allApproved) await processApprovedLoe(loeId, manager_id || updatedLoe.approved_by, partner_id !== undefined ? partner_id : updatedLoe.partner_id);
+  updatedLoe = await prisma.loe.findUnique({ where: { loe_id: loeId }, include: LOE_STANDARD_INCLUDE });
   res.json(await attachSignatureToLoe(enrichLoeWithCode(updatedLoe)));
 });
 
@@ -449,7 +530,7 @@ exports.approveItem = asyncHandler(async (req, res) => {
   clearLoeCache();
   const loeId = parseInt(req.params.id);
   const itemId = parseInt(req.params.itemId);
-  const { emp_id } = req.body;
+  const { emp_id, partner_id, manager_id } = req.body;
 
   // Strict check: Rejecting one line rejects the whole LOE
   const currentLoe = await prisma.loe.findUnique({
@@ -476,17 +557,18 @@ exports.approveItem = asyncHandler(async (req, res) => {
   if (allApproved) newLoeStatus = 'Approved';
   else if (hasRejected) newLoeStatus = 'Rejected';
 
-  const updatedLoe = await prisma.loe.update({
+  await prisma.loe.update({
     where: { loe_id: loeId },
-    data: { status: newLoeStatus, approved_by: allApproved ? parseInt(emp_id) : undefined },
-    include: { 
-      company: true, 
-      loe_items: { include: { service: { include: { department: true } } } } 
+    data: {
+      status: newLoeStatus,
+      approved_by: allApproved ? parseInt(emp_id) : undefined,
+      ...(partner_id !== undefined ? { partner_id: partner_id ? parseInt(partner_id) : null } : {})
     }
   });
 
-  if (allApproved) await processApprovedLoe(loeId, emp_id);
-  res.json(enrichLoeWithCode(updatedLoe));
+  if (allApproved) await processApprovedLoe(loeId, manager_id || emp_id, partner_id !== undefined ? partner_id : currentLoe.partner_id);
+  const finalLoe = await prisma.loe.findUnique({ where: { loe_id: loeId }, include: LOE_STANDARD_INCLUDE });
+  res.json(enrichLoeWithCode(finalLoe));
 });
 
 exports.rejectItem = asyncHandler(async (req, res) => {
@@ -541,7 +623,7 @@ exports.reject = asyncHandler(async (req, res) => {
 exports.approveAll = asyncHandler(async (req, res) => {
   clearLoeCache();
   const loeId = parseInt(req.params.id);
-  const { emp_id } = req.body;
+  const { emp_id, partner_id, manager_id } = req.body;
 
   // Strict check: Rejecting one line rejects the whole LOE
   const currentLoe = await prisma.loe.findUnique({
@@ -560,17 +642,18 @@ exports.approveAll = asyncHandler(async (req, res) => {
     data: { status: 'Approved', rejection_reason: null }
   });
 
-  const updatedLoe = await prisma.loe.update({
+  await prisma.loe.update({
     where: { loe_id: loeId },
-    data: { status: 'Approved', approved_by: emp_id ? parseInt(emp_id) : undefined },
-    include: { 
-      company: true, 
-      loe_items: { include: { service: { include: { department: true } } } } 
+    data: {
+      status: 'Approved',
+      approved_by: emp_id ? parseInt(emp_id) : undefined,
+      ...(partner_id !== undefined ? { partner_id: partner_id ? parseInt(partner_id) : null } : {})
     }
   });
 
-  await processApprovedLoe(loeId, emp_id);
-  res.json(enrichLoeWithCode(updatedLoe));
+  await processApprovedLoe(loeId, manager_id || emp_id, partner_id !== undefined ? partner_id : currentLoe.partner_id);
+  const finalLoe = await prisma.loe.findUnique({ where: { loe_id: loeId }, include: LOE_STANDARD_INCLUDE });
+  res.json(enrichLoeWithCode(finalLoe));
 });
 
 // GET /api/loes/:id/pdf
@@ -710,15 +793,14 @@ exports.clientAcceptance = asyncHandler(async (req, res) => {
       client_signatory_title: (signatory_title || 'Authorized Signatory').trim(),
       client_accepted_at: acceptedDate
     },
-    include: {
-      company: true,
-      creator: { select: { emp_id: true, name: true, email: true } },
-      approver: { select: { emp_id: true, name: true, email: true } },
-      loe_items: { include: { service: { include: { department: true } } } }
-    }
+    include: LOE_STANDARD_INCLUDE
   });
 
-  const enriched = enrichLoeWithCode(updatedLoe);
+  if (updatedLoe.status === 'Approved' && !updatedLoe.job) {
+    await processApprovedLoe(loeId, updatedLoe.approved_by || updatedLoe.created_by, updatedLoe.partner_id);
+  }
+  const latestLoe = await prisma.loe.findUnique({ where: { loe_id: loeId }, include: LOE_STANDARD_INCLUDE });
+  const enriched = enrichLoeWithCode(latestLoe || updatedLoe);
 
   // Notify leaders of client acceptance
   const leaders = await getManagersAndAdmins();

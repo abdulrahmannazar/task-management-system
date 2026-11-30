@@ -1,12 +1,13 @@
 const prisma = require('../config/db');
 const jwt = require('jsonwebtoken');
 const asyncHandler = require('../middlewares/asyncHandler');
-const { generateTaskCode } = require('../utils/taskCodeHelper');
+const { generateTaskCode, generateJobCode } = require('../utils/taskCodeHelper');
 const { sendTaskReminderEmail, sendTaskCompletedEmail } = require('../services/emailService');
 
 const taskCache = new Map();
 const TASK_CACHE_TTL = 8000;
 const clearTaskCache = () => taskCache.clear();
+exports.clearTaskCache = clearTaskCache;
 
 const getEmpId = (req) => {
   const authHeader = req.headers.authorization;
@@ -37,10 +38,12 @@ exports.getAll = asyncHandler(async (req, res) => {
       job: {
         include: {
           manager: { select: { emp_id: true, name: true, email: true } },
+          partner: { select: { emp_id: true, name: true, email: true } },
           loe: {
             include: {
               company: true,
               creator: { select: { emp_id: true, name: true, email: true } },
+              partner: { select: { emp_id: true, name: true, email: true } },
               loe_items: { include: { service: true } }
             }
           }
@@ -52,10 +55,24 @@ exports.getAll = asyncHandler(async (req, res) => {
 
   if (role === 'ADMIN') {
     // Admin sees all
-  } else if (role === 'MANAGER' && !isNaN(deptId)) {
-    query.where = { service: { department_id: deptId } };
+  } else if (role === 'MANAGER') {
+    const orConds = [];
+    if (!isNaN(deptId)) orConds.push({ service: { department_id: deptId } });
+    if (!isNaN(empId)) {
+      orConds.push({ job: { manager_id: empId } });
+      orConds.push({ job: { partner_id: empId } });
+      orConds.push({ job: { loe: { partner_id: empId } } });
+      orConds.push({ assignees: { some: { emp_id: empId } } });
+    }
+    if (orConds.length > 0) query.where = { OR: orConds };
   } else if (!isNaN(empId)) {
-    query.where = { assignees: { some: { emp_id: empId } } };
+    query.where = {
+      OR: [
+        { assignees: { some: { emp_id: empId } } },
+        { job: { partner_id: empId } },
+        { job: { manager_id: empId } }
+      ]
+    };
   }
 
   const tasks = await prisma.task.findMany(query);
@@ -66,9 +83,18 @@ exports.getAll = asyncHandler(async (req, res) => {
       const companyName = t.job?.loe?.company?.name || 'CMP';
       code = generateTaskCode(companyName, t.scope || t.service?.name, t.task_id || idx + 1);
     }
+    const jobObj = t.job
+      ? {
+          ...t.job,
+          job_code: t.job.job_code
+            ? String(t.job.job_code).toUpperCase()
+            : generateJobCode(t.job.loe?.company?.name, t.job.loe?.start_date, t.job.job_id)
+        }
+      : t.job;
     return {
       ...t,
-      task_code: String(code).toUpperCase()
+      task_code: String(code).toUpperCase(),
+      job: jobObj
     };
   });
 
@@ -89,10 +115,12 @@ exports.getById = asyncHandler(async (req, res) => {
       job: {
         include: {
           manager: { select: { emp_id: true, name: true, email: true } },
+          partner: { select: { emp_id: true, name: true, email: true } },
           loe: {
             include: {
               company: true,
               creator: { select: { emp_id: true, name: true, email: true } },
+              partner: { select: { emp_id: true, name: true, email: true } },
               loe_items: { include: { service: true } }
             }
           }
@@ -128,13 +156,20 @@ exports.create = asyncHandler(async (req, res) => {
     let job = await prisma.job.findUnique({ where: { loe_id: parsedLoeId } });
 
     if (!job) {
-      const loe = await prisma.loe.findUnique({ where: { loe_id: parsedLoeId } });
+      const loe = await prisma.loe.findUnique({ where: { loe_id: parsedLoeId }, include: { company: true } });
       job = await prisma.job.create({
         data: {
           loe_id: parsedLoeId,
           manager_id: loe?.created_by || 1,
-          status: 'In-Progress'
+          partner_id: loe?.partner_id || null,
+          status: 'In-Progress',
+          invoicing_status: 'Not Invoiced'
         }
+      });
+      const computedCode = generateJobCode(loe?.company?.name, loe?.start_date, job.job_id);
+      job = await prisma.job.update({
+        where: { job_id: job.job_id },
+        data: { job_code: computedCode }
       });
     }
     targetJobId = job.job_id;
@@ -235,10 +270,12 @@ exports.update = asyncHandler(async (req, res) => {
       job: {
         include: {
           manager: { select: { emp_id: true, name: true, email: true } },
+          partner: { select: { emp_id: true, name: true, email: true } },
           loe: {
             include: {
               company: true,
               creator: { select: { emp_id: true, name: true, email: true } },
+              partner: { select: { emp_id: true, name: true, email: true } },
               loe_items: { include: { service: true } }
             }
           }

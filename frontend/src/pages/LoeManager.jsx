@@ -47,12 +47,14 @@ export default function LoeManager() {
   const [departments, setDepartments] = useState([]);
   const [services, setServices] = useState([]);
   const [companies, setCompanies] = useState([]);
+  const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
   const [downloadingId, setDownloadingId] = useState(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   
   const [formData, setFormData] = useState({
     company_id: '',
+    partner_id: '',
     type: 'Adhoc',
     billing_frequency: 'One-Time',
     currency: 'LKR',
@@ -99,7 +101,8 @@ export default function LoeManager() {
         fetchLoes(),
         fetchDepartments(),
         fetchServices(),
-        fetchCompanies()
+        fetchCompanies(),
+        fetchEmployees()
       ]);
       setLoading(false);
     };
@@ -210,6 +213,18 @@ export default function LoeManager() {
     }
   };
 
+  const fetchEmployees = async () => {
+    try {
+      if (!token) return;
+      const data = await fetchCachedJson('/api/employees');
+      if (Array.isArray(data)) {
+        setEmployees(data);
+      }
+    } catch (err) {
+      console.error('Failed to load employees', err);
+    }
+  };
+
   const handleChange = (e) => {
     const { name, value } = e.target;
 
@@ -251,6 +266,7 @@ export default function LoeManager() {
     setActiveScopeEditor(null);
     setFormData({
       company_id: '',
+      partner_id: '',
       type: 'Adhoc',
       billing_frequency: 'One-Time',
       currency: 'LKR',
@@ -271,6 +287,7 @@ export default function LoeManager() {
     setEditingPreviousStatus(null);
     setFormData({
       company_id: '',
+      partner_id: '',
       type: 'Adhoc',
       billing_frequency: 'One-Time',
       currency: 'LKR',
@@ -619,6 +636,7 @@ export default function LoeManager() {
 
     setFormData({
       company_id: loe.company_id,
+      partner_id: loe.partner_id || loe.job?.partner_id || '',
       type: loe.type === 'Retainer' ? 'Retainer' : 'Adhoc',
       billing_frequency: loe.billing_frequency || (loe.type === 'Retainer' ? 'Monthly' : 'One-Time'),
       currency: loe.currency || 'LKR',
@@ -721,6 +739,7 @@ export default function LoeManager() {
         body: JSON.stringify({
           company_id: Number(formData.company_id),
           created_by: user.emp_id || 2, 
+          partner_id: formData.partner_id ? Number(formData.partner_id) : null,
           type: formData.type,
           billing_frequency: formData.billing_frequency,
           currency: formData.currency,
@@ -811,8 +830,9 @@ export default function LoeManager() {
   const displayedLoes = loes.filter(loe => {
     if (!isAdmin) {
       const isCreator = loe.created_by === user?.emp_id;
+      const isPartner = loe.partner_id === user?.emp_id || loe.job?.partner_id === user?.emp_id || loe.job?.manager_id === user?.emp_id;
       const hasDept = (loe.loe_items || []).some(item => item.service?.department_id === userDeptId);
-      if (!hasDept && !isCreator) return false;
+      if (!hasDept && !isCreator && !isPartner) return false;
     }
 
     if (filterCompany) {
@@ -1393,22 +1413,43 @@ export default function LoeManager() {
             {formError && <div style={styles.errorBox}>{formError}</div>}
 
             <form onSubmit={handleSubmit} style={styles.form}>
-              <div style={styles.fieldGroup}>
-                <label style={styles.label}>Select Client Company *</label>
-                <select 
-                  name="company_id" 
-                  value={formData.company_id} 
-                  onChange={handleChange} 
-                  required 
-                  style={styles.input}
-                >
-                  <option value="" disabled>Select Company</option>
-                  {companies.map((comp) => (
-                    <option key={comp.company_id} value={comp.company_id}>
-                      {comp.name || comp.company_name || `Company #${comp.company_id}`}
-                    </option>
-                  ))}
-                </select>
+              <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                <div style={{ ...styles.fieldGroup, flex: 1, minWidth: '220px' }}>
+                  <label style={styles.label}>Select Client Company *</label>
+                  <select 
+                    name="company_id" 
+                    value={formData.company_id} 
+                    onChange={handleChange} 
+                    required 
+                    style={styles.input}
+                  >
+                    <option value="" disabled>Select Company</option>
+                    {companies.map((comp) => (
+                      <option key={comp.company_id} value={comp.company_id}>
+                        {comp.name || comp.company_name || `Company #${comp.company_id}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div style={{ ...styles.fieldGroup, flex: 1, minWidth: '220px' }}>
+                  <label style={styles.label}>Supervising Partner / Person in Charge</label>
+                  <select
+                    name="partner_id"
+                    value={formData.partner_id}
+                    onChange={handleChange}
+                    style={styles.input}
+                  >
+                    <option value="">-- Select Partner / Person in Charge --</option>
+                    {employees
+                      .filter((emp) => emp.is_active !== false)
+                      .map((emp) => (
+                        <option key={emp.emp_id} value={emp.emp_id}>
+                          {emp.name} ({emp.role}{emp.department?.name ? ` · ${emp.department.name}` : ''})
+                        </option>
+                      ))}
+                  </select>
+                </div>
               </div>
 
               <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>

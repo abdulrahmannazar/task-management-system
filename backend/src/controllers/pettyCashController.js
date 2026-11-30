@@ -223,14 +223,14 @@ exports.getAllocatedTasks = asyncHandler(async (req, res) => {
   };
 
   if (role === 'ADMIN') {
-    query.where = { status: { not: 'Completed' } };
+    query.where = { status: { notIn: ['Completed', 'Discontinued'] } };
   } else if (role === 'MANAGER') {
     const conditions = [];
     if (deptId) conditions.push({ service: { department_id: deptId } });
     if (empId) conditions.push({ assignees: { some: { emp_id: empId } } });
     query.where = {
       AND: [
-        { status: { not: 'Completed' } },
+        { status: { notIn: ['Completed', 'Discontinued'] } },
         conditions.length > 0 ? { OR: conditions } : {}
       ]
     };
@@ -239,7 +239,7 @@ exports.getAllocatedTasks = asyncHandler(async (req, res) => {
       return res.status(401).json({ error: 'User identification required' });
     }
     query.where = {
-      status: { not: 'Completed' },
+      status: { notIn: ['Completed', 'Discontinued'] },
       assignees: { some: { emp_id: empId } }
     };
   }
@@ -327,6 +327,12 @@ exports.create = asyncHandler(async (req, res) => {
 
   if (!task) {
     return res.status(404).json({ error: 'Selected task was not found.' });
+  }
+
+  if (task.status === 'Completed' || task.status === 'Discontinued') {
+    return res.status(400).json({
+      error: `Petty cash requests cannot be submitted against a ${task.status} task. Select an active assigned task.`
+    });
   }
 
   const isAssignee = task.assignees.some((a) => a.emp_id === empId);
