@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { API_BASE } from '../utils/api';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import Navbar from '../components/Navbar';
 import BlobLoader from '../components/BlobLoader';
 
@@ -19,7 +19,8 @@ const CURRENCY_SYMBOLS = {
 
 export default function DispatchTracker() {
   const navigate = useNavigate();
-  const [activeTab, setActiveTab] = useState('loe'); // 'loe' | 'invoices'
+  const location = useLocation();
+  const [activeTab, setActiveTab] = useState(() => location.state?.tab === 'invoices' ? 'invoices' : 'loe'); // 'loe' | 'invoices'
   const [filterStatus, setFilterStatus] = useState('ALL'); // 'ALL' | 'SENT' | 'NOT_SENT'
   const [loes, setLoes] = useState([]);
   const [invoices, setInvoices] = useState([]);
@@ -93,8 +94,11 @@ export default function DispatchTracker() {
     }
   };
 
-    const isItemSent = (type, item) => {
+  const isItemSent = (type, item) => {
     if (type === 'loe' && item.is_dispatched) return true;
+    if (type === 'inv' && item.is_sent_to_client !== undefined) {
+      return Boolean(item.is_sent_to_client);
+    }
     const id = type === 'loe' ? item.loe_id : item.invoice_id;
     const key = `${type}_${id}`;
     if (dispatchMap[key] !== undefined) {
@@ -105,6 +109,7 @@ export default function DispatchTracker() {
 
   const getSentTimestamp = (type, item) => {
     if (type === 'loe' && item.last_dispatched_at) return item.last_dispatched_at;
+    if (type === 'inv' && item.sent_at) return item.sent_at;
     const id = type === 'loe' ? item.loe_id : item.invoice_id;
     const key = `${type}_${id}`;
     return dispatchMap[key]?.sent_at || item.sent_at || item.last_dispatched_at || null;
@@ -205,6 +210,14 @@ export default function DispatchTracker() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Failed to dispatch Invoice to client');
 
+      setInvoices((prev) =>
+        prev.map((i) =>
+          i.invoice_id === inv.invoice_id
+            ? (data.invoice || { ...i, is_sent_to_client: true, sent_at: data.sent_at || new Date().toISOString() })
+            : i
+        )
+      );
+
       // Update localStorage sync
       const key = `inv_${inv.invoice_id}`;
       const updatedMap = {
@@ -245,6 +258,34 @@ export default function DispatchTracker() {
 
     setError('');
     const timestamp = nextSentState ? new Date().toISOString() : null;
+
+    if (type === 'inv') {
+      try {
+        const res = await fetch(`${API_BASE}/api/invoices/${item.invoice_id}/mark-sent`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({ is_sent_to_client: nextSentState })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to update invoice dispatch status');
+
+        setInvoices((prev) =>
+          prev.map((i) =>
+            i.invoice_id === item.invoice_id
+              ? (data.invoice || { ...i, is_sent_to_client: nextSentState, sent_at: data.sent_at || timestamp })
+              : i
+          )
+        );
+        setToastMsg(data.message || 'Invoice dispatch status updated.');
+        setTimeout(() => setToastMsg(''), 5000);
+      } catch (err) {
+        setError(err.message);
+        return;
+      }
+    }
 
     const updatedMap = {
       ...dispatchMap,
