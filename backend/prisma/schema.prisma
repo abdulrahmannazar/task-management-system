@@ -35,8 +35,10 @@ model Employee {
   subordinates         Employee[]              @relation("EmployeeHierarchy")
   loes_created         Loe[]                   @relation("LoeCreator")
   loes_approved        Loe[]                   @relation("LoeApprover")
+  loes_partnered       Loe[]                   @relation("LoePartner")
   department_approvals LoeDepartmentApproval[] @relation("DepartmentReviewer")
   jobs_managed         Job[]                   @relation("JobManager")
+  jobs_partnered       Job[]                   @relation("JobPartner")
   tasks                Task[]                  @relation("TaskAssignees")
   notifications        Notification[]          // NEW: In-app notifications
   petty_cash_requests          PettyCash[]             @relation("PettyCashRequester")
@@ -103,6 +105,7 @@ model Loe {
   company_id           Int
   created_by           Int
   approved_by          Int?
+  partner_id           Int?
   status               String                  @db.VarChar(50)
   type                 String                  @db.VarChar(50)
   billing_frequency    String                  @default("One-Time") @db.VarChar(50)
@@ -119,6 +122,7 @@ model Loe {
   company              Company                 @relation(fields: [company_id], references: [company_id])
   creator              Employee                @relation("LoeCreator", fields: [created_by], references: [emp_id])
   approver             Employee?               @relation("LoeApprover", fields: [approved_by], references: [emp_id])
+  partner              Employee?               @relation("LoePartner", fields: [partner_id], references: [emp_id])
   loe_items            LoeItem[]
   department_approvals LoeDepartmentApproval[]
   job                  Job?
@@ -163,15 +167,20 @@ model LoeDepartmentApproval {
 }
 
 model Job {
-  job_id     Int       @id @default(autoincrement())
-  loe_id     Int       @unique
-  manager_id Int
-  status     String    @db.VarChar(50)
-  deadline   DateTime? @db.Date
+  job_id              Int       @id @default(autoincrement())
+  job_code            String?   @db.VarChar(50)
+  loe_id              Int       @unique
+  manager_id          Int
+  partner_id          Int?
+  status              String    @db.VarChar(50)
+  deadline            DateTime? @db.Date
+  invoicing_status    String    @default("Not Invoiced") @db.VarChar(50)
+  not_invoiced_reason String?   @db.Text
 
   // Relations
   loe        Loe       @relation(fields: [loe_id], references: [loe_id])
   manager    Employee  @relation("JobManager", fields: [manager_id], references: [emp_id])
+  partner    Employee? @relation("JobPartner", fields: [partner_id], references: [emp_id])
   tasks      Task[]
   invoices   Invoice[] // CHANGED: 1-to-Many
 
@@ -179,17 +188,19 @@ model Job {
 }
 
 model Task {
-  task_id          Int         @id @default(autoincrement())
-  task_code        String?     @db.VarChar(50)
-  job_id           Int
-  service_id       Int
-  status           String      @db.VarChar(50)
-  service_deadline DateTime?   @db.Date
-  deadline         DateTime?   @db.Date
-  duration_days    Int?       
-  scope            String?     @db.Text
-  comments         String?     @db.Text
-  last_reminded_at DateTime?   @db.Timestamp() // NEW: For reminder tracking
+  task_id             Int         @id @default(autoincrement())
+  task_code           String?     @db.VarChar(50)
+  job_id              Int
+  service_id          Int
+  status              String      @db.VarChar(50)
+  service_deadline    DateTime?   @db.Date
+  deadline            DateTime?   @db.Date
+  duration_days       Int?       
+  scope               String?     @db.Text
+  comments            String?     @db.Text
+  last_reminded_at    DateTime?   @db.Timestamp() // NEW: For reminder tracking
+  is_recurring        Boolean     @default(false)
+  recurrence_interval String?     @db.VarChar(30)
 
   // Relations
   job                 Job         @relation(fields: [job_id], references: [job_id], onDelete: Cascade)
@@ -210,9 +221,11 @@ model Invoice {
   issued_date      DateTime         @db.Date
   due_date         DateTime         @db.Date
   last_reminded_at DateTime?        @db.Timestamp() // NEW: For reminder tracking
-  invoice_type     String           @default("Standard") @db.VarChar(50)
-  paid_amount      Decimal          @default(0.00) @db.Decimal(12, 2)
-  notes            String?          @db.Text
+  invoice_type      String           @default("Standard") @db.VarChar(50)
+  paid_amount       Decimal          @default(0.00) @db.Decimal(12, 2)
+  notes             String?          @db.Text
+  is_sent_to_client Boolean          @default(false)
+  sent_at           DateTime?        @db.Timestamp()
 
   // Relations
   job              Job              @relation(fields: [job_id], references: [job_id])

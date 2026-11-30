@@ -11,6 +11,55 @@ const prisma = require('../config/db');
 const asyncHandler = require('../middlewares/asyncHandler');
 const { generateInvoicePdf, prewarmInvoicePdf } = require('../services/pdfService');
 const { sendInvoiceReminderEmail, sendInvoiceDispatchToClientEmail } = require('../services/emailService');
+const { computeJobInvoicingStatus } = require('../utils/taskCodeHelper');
+
+const INVOICE_STANDARD_INCLUDE = {
+  payments: {
+    orderBy: { payment_id: 'desc' }
+  },
+  job: {
+    include: {
+      manager: { select: { emp_id: true, name: true, email: true } },
+      partner: { select: { emp_id: true, name: true, email: true } },
+      loe: {
+        include: {
+          company: true,
+          creator: { select: { emp_id: true, name: true, email: true } },
+          approver: { select: { emp_id: true, name: true, email: true } },
+          partner: { select: { emp_id: true, name: true, email: true } },
+          loe_items: {
+            include: {
+              service: {
+                include: { department: true }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+};
+
+async function syncJobInvoicingStatus(jobId) {
+  if (!jobId) return;
+  try {
+    const job = await prisma.job.findUnique({
+      where: { job_id: jobId },
+      include: {
+        loe: { include: { loe_items: true } },
+        invoices: true
+      }
+    });
+    if (!job) return;
+    const status = computeJobInvoicingStatus(job.loe?.loe_items || [], job.invoices || []);
+    await prisma.job.update({
+      where: { job_id: jobId },
+      data: { invoicing_status: status }
+    });
+  } catch (err) {
+    console.error('[Invoice] Failed to sync job invoicing_status:', err.message);
+  }
+}
 
 // GET /api/invoices
 exports.getAll = asyncHandler(async (req, res) => {
@@ -23,29 +72,7 @@ exports.getAll = asyncHandler(async (req, res) => {
   const deptId = parseInt(req.query.department_id);
 
   const query = {
-    include: {
-      payments: {
-        orderBy: { payment_id: 'desc' }
-      },
-      job: {
-        include: {
-          loe: {
-            include: {
-              company: true,
-              creator: { select: { emp_id: true, name: true, email: true } },
-              approver: { select: { emp_id: true, name: true, email: true } },
-              loe_items: {
-                include: {
-                  service: {
-                    include: { department: true }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
+    include: INVOICE_STANDARD_INCLUDE,
     orderBy: { invoice_id: 'desc' }
   };
 
@@ -89,27 +116,7 @@ exports.getById = asyncHandler(async (req, res) => {
 
   const invoice = await prisma.invoice.findUnique({
     where: { invoice_id: id },
-    include: {
-      payments: {
-        orderBy: { payment_id: 'desc' }
-      },
-      job: {
-        include: {
-          loe: {
-            include: {
-              company: true,
-              loe_items: {
-                include: {
-                  service: {
-                    include: { department: true }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
+    include: INVOICE_STANDARD_INCLUDE
   });
 
   if (!invoice) return res.status(404).json({ error: 'Invoice not found' });
@@ -156,23 +163,14 @@ exports.create = asyncHandler(async (req, res) => {
       due_date: dueDateObj,
       invoice_type: invoice_type || 'Standard',
       paid_amount: 0,
-      notes: notes || null
+      notes: notes || null,
+      is_sent_to_client: false,
+      sent_at: null
     },
-    include: {
-      job: {
-        include: {
-          loe: {
-            include: {
-              company: true,
-              loe_items: { include: { service: { include: { department: true } } } }
-            }
-          }
-        }
-      },
-      payments: true
-    }
+    include: INVOICE_STANDARD_INCLUDE
   });
 
+  await syncJobInvoicingStatus(numericJobId);
   res.status(201).json(newInvoice);
 });
 
@@ -382,7 +380,7 @@ exports.update = asyncHandler(async (req, res) => {
   const id = parseInt(req.params.id);
   if (isNaN(id)) return res.status(400).json({ error: 'Invalid Invoice ID' });
 
-  const { status, due_date, total_amount, paid_amount, notes, invoice_type } = req.body;
+  const { status, due_date, total_amount, paid_amount, notes, invoice_type, is_sent_to_client, sent_at } = req.body;
   const data = {};
   if (status !== undefined) data.status = status;
   if (due_date !== undefined) data.due_date = new Date(due_date);
@@ -390,33 +388,20 @@ exports.update = asyncHandler(async (req, res) => {
   if (paid_amount !== undefined) data.paid_amount = Number(paid_amount);
   if (notes !== undefined) data.notes = notes;
   if (invoice_type !== undefined) data.invoice_type = invoice_type;
+  if (is_sent_to_client !== undefined) {
+    data.is_sent_to_client = Boolean(is_sent_to_client);
+    data.sent_at = data.is_sent_to_client ? (sent_at ? new Date(sent_at) : new Date()) : null;
+  }
 
   const updatedInvoice = await prisma.invoice.update({
     where: { invoice_id: id },
     data,
-    include: {
-      payments: {
-        orderBy: { payment_id: 'desc' }
-      },
-      job: {
-        include: {
-          loe: {
-            include: {
-              company: true,
-              loe_items: {
-                include: {
-                  service: {
-                    include: { department: true }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
+    include: INVOICE_STANDARD_INCLUDE
   });
 
+  if (total_amount !== undefined && updatedInvoice.job_id) {
+    await syncJobInvoicingStatus(updatedInvoice.job_id);
+  }
   res.json(updatedInvoice);
 });
 
@@ -535,8 +520,70 @@ const deleteInvoice = asyncHandler(async (req, res) => {
   const id = parseInt(req.params.id);
   if (isNaN(id)) return res.status(400).json({ error: 'Invalid Invoice ID' });
 
+  const existing = await prisma.invoice.findUnique({ where: { invoice_id: id }, select: { job_id: true } });
   await prisma.invoice.delete({ where: { invoice_id: id } });
+  if (existing?.job_id) {
+    await syncJobInvoicingStatus(existing.job_id);
+  }
   res.json({ message: 'Invoice deleted successfully' });
+});
+
+// PUT / POST /api/invoices/:id/mark-sent
+exports.markSentToClient = asyncHandler(async (req, res) => {
+  clearInvoiceCache();
+  const invoiceId = parseInt(req.params.id);
+  if (isNaN(invoiceId)) return res.status(400).json({ error: 'Invalid Invoice ID format' });
+
+  const invoice = await prisma.invoice.findUnique({
+    where: { invoice_id: invoiceId },
+    include: INVOICE_STANDARD_INCLUDE
+  });
+  if (!invoice) return res.status(404).json({ error: 'Invoice not found' });
+
+  const nextSent = req.body && req.body.is_sent_to_client !== undefined
+    ? Boolean(req.body.is_sent_to_client)
+    : true;
+
+  if (nextSent) {
+    const invStatusLower = String(invoice.status || '').trim().toLowerCase();
+    const loeStatus = invoice.job?.loe?.status;
+    const isUnapprovedInvoice =
+      invStatusLower === 'approval pending' ||
+      invStatusLower === 'pending approval' ||
+      invStatusLower === 'rejected' ||
+      invStatusLower === 'draft' ||
+      (loeStatus !== undefined && loeStatus !== null && String(loeStatus).trim().toLowerCase() !== 'approved');
+
+    if (isUnapprovedInvoice) {
+      return res.status(400).json({
+        error: `Cannot mark Invoice as sent: Approval is still pending (Current status: ${loeStatus || invoice.status || 'Approval Pending'}).`
+      });
+    }
+  }
+
+  const now = new Date();
+  const updatedInvoice = await prisma.invoice.update({
+    where: { invoice_id: invoiceId },
+    data: {
+      is_sent_to_client: nextSent,
+      sent_at: nextSent ? now : null
+    },
+    include: INVOICE_STANDARD_INCLUDE
+  });
+
+  try {
+    const { clearLoeCache } = require('./loeController');
+    if (clearLoeCache) clearLoeCache();
+  } catch (_) {}
+
+  const invCode = `INV-${String(invoiceId).padStart(5, '0')}`;
+  res.json({
+    message: nextSent
+      ? `Invoice ${invCode} marked as Sent to Client.`
+      : `Invoice ${invCode} marked as Internal / Not Sent.`,
+    invoice: updatedInvoice,
+    sent_at: updatedInvoice.sent_at ? updatedInvoice.sent_at.toISOString() : null
+  });
 });
 
 // POST /api/invoices/:id/send-to-client
@@ -609,10 +656,24 @@ exports.sendToClient = asyncHandler(async (req, res) => {
   }
 
   const now = new Date();
+  const updatedInvoice = await prisma.invoice.update({
+    where: { invoice_id: invoiceId },
+    data: {
+      is_sent_to_client: true,
+      sent_at: now
+    },
+    include: INVOICE_STANDARD_INCLUDE
+  });
+
+  try {
+    const { clearLoeCache } = require('./loeController');
+    if (clearLoeCache) clearLoeCache();
+  } catch (_) {}
+
   const invCode = `INV-${String(invoice.invoice_id).padStart(5, '0')}`;
   res.json({
     message: `Invoice ${invCode} successfully dispatched to ${targetEmail}${senderEmail ? ` from ${senderEmail}` : ''}.`,
-    invoice,
+    invoice: updatedInvoice,
     sent_at: now.toISOString()
   });
 });
